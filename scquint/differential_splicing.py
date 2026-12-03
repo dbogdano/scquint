@@ -6,7 +6,7 @@ import scipy.sparse as sp_sparse
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from joblib import Parallel, delayed
+from joblib import Parallel, delayed, parallel_config
 from pyro.distributions import Dirichlet, DirichletMultinomial, Gamma, Multinomial
 import scanpy as sc
 from scipy.special import softmax
@@ -331,12 +331,21 @@ class MultiGroupDirichletMultinomialGLM(nn.Module):
         alpha_group_idx=None,
         n_alpha_groups=1,
         mixture=False,
+        row_weights=None,
     ):
         super(MultiGroupDirichletMultinomialGLM, self).__init__()
         self.n_covariates = n_covariates
         self.n_classes = n_classes
         self.n_alpha_groups = n_alpha_groups
         self.mixture = mixture
+        # Optional multiplicity of each row of (X, Y). Rows that stand for several
+        # identical cells (same design row, concentration group and counts) give
+        # exactly the likelihood of the uncollapsed data; see
+        # `_collapse_identical_cells`. None = every row is one cell.
+        if row_weights is not None:
+            self.register_buffer("row_weights", torch.tensor(row_weights, dtype=torch.double))
+        else:
+            self.row_weights = None
         if init_A is None:
             init_A = np.zeros((n_covariates, n_classes - 1))
         if init_log_alpha is None:
@@ -369,13 +378,33 @@ class MultiGroupDirichletMultinomialGLM(nn.Module):
 
     def loss_function(self, X, Y):
         A, alpha, concentration, P = self.forward(X)
-        ll = DirichletMultinomial(concentration, validate_args=False).log_prob(Y).sum()
+        lp = DirichletMultinomial(concentration, validate_args=False).log_prob(Y)
+        ll = lp.sum() if self.row_weights is None else (self.row_weights * lp).sum()
         res = (
             - ll
             - Gamma(self.conc_shape, self.conc_rate).log_prob(alpha).sum()
         )
         self.ll = ll
         return res
+
+
+def _collapse_identical_cells(codes_local, y):
+    """
+    Merge cells with the same group and the same junction counts into one row
+    with a multiplicity.
+
+    In the multi-group model a cell's design row (full and constrained null) and
+    its concentration parameter depend only on its group, so the log-likelihood
+    is a sum of identical terms over such cells. Summing each distinct term once,
+    times its multiplicity, is exact. Sparse single-cell junction counts repeat a
+    lot - e.g. 40,674 covered cells of one intron group collapse to 2,783 rows -
+    and the cost of every likelihood evaluation scales with the number of rows.
+
+    Returns (codes_rows, y_rows, multiplicity).
+    """
+    key = np.column_stack([np.asarray(codes_local, dtype=float), np.asarray(y, dtype=float)])
+    uniq, mult = np.unique(key, axis=0, return_counts=True)
+    return uniq[:, 0].astype(int), uniq[:, 1:], mult.astype(float)
 
 
 def fit_model(model_initializer, X, Y, device="cpu"):
@@ -593,7 +622,24 @@ def run_regression_multigroup(args):
         n_groups: total number of groups
         opts: dict with keys alpha_mode ("shared" | "per_group"), weights
             ("cells" | "reads" | "equal"), null_space ("simplex" | "logit"),
-            min_cells_per_target, min_cells_per_group, group_names, device
+            min_cells_per_target, min_cells_per_group, group_names, device,
+            and three speed options (defaults in parentheses):
+            collapse_cells (True): fit on distinct (group, counts) rows with
+                multiplicities - the same likelihood, so the same fits.
+            warm_start_null (True): start each constrained null fit from the
+                full fit (the other groups' coefficients and all
+                concentrations) instead of from the pooled-count initialization.
+                Same optimum; ~10x fewer optimizer evaluations per target.
+            min_abs_delta_psi (None): if set, targets whose full-fit
+                max_j |psi_a - psi_b| is below it get no null fit; they are
+                reported with p_value=1.0, tested=True (so they enter BH as
+                p=1, which can only make BH more conservative), and
+                skip_reason="lrt_skipped_small_delta_psi", with psi_a/psi_b/
+                alpha filled from the full fit.
+
+            On 70,867 Allen SSv4 cells x 210 subclasses, collapse + warm start
+            gave the same p-values (3 decimals) as the plain fits and were 29x
+            faster with 3 targets per intron group (16 s vs 464 s, 1 thread).
 
     Returns (df_intron_group, df_intron); both carry a `test_group` column with
     one block of rows per target.
@@ -606,6 +652,9 @@ def run_regression_multigroup(args):
     null_space = opts.get("null_space", "simplex")
     group_names = opts.get("group_names")
     device = opts.get("device", "cpu")
+    collapse_cells = opts.get("collapse_cells", True)
+    warm_start_null = opts.get("warm_start_null", True)
+    min_abs_delta_psi = opts.get("min_abs_delta_psi", None)
     pseudocounts = 10.0
 
     def name_of(code):
@@ -656,21 +705,31 @@ def run_regression_multigroup(args):
     for k in range(K):
         init_A[k] = alr(y[codes_local == k].sum(axis=0) + pseudocounts, denominator_idx=-1)
 
+    # Rows the models are fit on: one per cell, or one per distinct (group,
+    # counts) with a multiplicity. Everything above (pooling, init, weights) uses
+    # the cells themselves.
+    if collapse_cells:
+        codes_fit, y_fit, row_weights = _collapse_identical_cells(codes_local, y)
+    else:
+        codes_fit, y_fit, row_weights = codes_local, y, None
+    n_rows = len(codes_fit)
+
     n_alpha_groups = K if alpha_mode == "per_group" else 1
-    alpha_group_idx = codes_local if alpha_mode == "per_group" else np.zeros(1, dtype=int)
+    alpha_group_idx = codes_fit if alpha_mode == "per_group" else np.zeros(1, dtype=int)
 
     # --- unconstrained K-group model, fit once for all targets ---
     # x_alt is one-hot, so mixture=True and mixture=False are equivalent here
-    x_alt = np.zeros((n_cells, K), dtype=float)
-    x_alt[np.arange(n_cells), codes_local] = 1.0
+    x_alt = np.zeros((n_rows, K), dtype=float)
+    x_alt[np.arange(n_rows), codes_fit] = 1.0
     model_alt = lambda: MultiGroupDirichletMultinomialGLM(
         K, n_classes, init_A=init_A, init_log_alpha=np.ones(n_alpha_groups) * 1.0,
         alpha_group_idx=alpha_group_idx, n_alpha_groups=n_alpha_groups,
-        mixture=True,
+        mixture=True, row_weights=row_weights,
     )
-    ll_alt, model_alt = fit_model(model_alt, x_alt, y, device=device)
+    ll_alt, model_alt = fit_model(model_alt, x_alt, y_fit, device=device)
     A_alt = model_alt.get_full_A().cpu().detach().numpy()
-    alpha_alt = np.exp(model_alt.log_alpha.cpu().detach().numpy())
+    log_alpha_alt = model_alt.log_alpha.cpu().detach().numpy().copy()
+    alpha_alt = np.exp(log_alpha_alt)
     psi_per_group = np.stack([softmax(A_alt[k]) for k in range(K)])
 
     dfs_intron_group, dfs_intron = [], []
@@ -713,28 +772,7 @@ def run_regression_multigroup(args):
             dfs_intron.append(i)
             continue
 
-        x_null, other = _build_constrained_null_design(codes_local, K, target_local, w)
-        init_A_null = init_A[other]
-        model_null = lambda: MultiGroupDirichletMultinomialGLM(
-            K - 1, n_classes, init_A=init_A_null,
-            init_log_alpha=np.ones(n_alpha_groups) * 1.0,
-            alpha_group_idx=alpha_group_idx, n_alpha_groups=n_alpha_groups,
-            mixture=(null_space == "simplex"),
-        )
-        ll_null, model_null = fit_model(model_null, x_null, y, device=device)
-
-        opt_warning = bool(ll_alt + 1e-2 < ll_null)
-        if opt_warning:
-            print(
-                f"WARNING: optimization failed for intron_group {intron_group}, "
-                f"target {target_name}: ll_null={ll_null} ll_full={ll_alt}"
-            )
-            p_value = 1.0
-        else:
-            p_value = lrtest(ll_null, ll_alt, n_classes - 1)
-        if np.isnan(p_value):
-            p_value = 1.0
-
+        other = np.array([k for k in range(K) if k != target_local])
         psi_a = psi_per_group[target_local]
         # weighted mean of the other groups' PSI on the simplex. With the default
         # null_space="simplex" this is the reference the LRT contrasts against,
@@ -751,6 +789,40 @@ def run_regression_multigroup(args):
             alpha_target = float(alpha_alt[0])
             alpha_rest = float(alpha_alt[0])
 
+        if min_abs_delta_psi is not None and np.abs(psi_a - psi_b).max() < min_abs_delta_psi:
+            # too small to be called whatever the p-value: no null fit, p = 1
+            p_value, ll_null, opt_warning = 1.0, np.nan, False
+            skip_reason = "lrt_skipped_small_delta_psi"
+        else:
+            x_null, other = _build_constrained_null_design(codes_fit, K, target_local, w)
+            if warm_start_null:
+                # the full fit restricted to the other groups is a feasible,
+                # near-optimal point of the null; only the target's mean moves
+                init_A_null = A_alt[other, :-1]
+                init_log_alpha_null = log_alpha_alt
+            else:
+                init_A_null = init_A[other]
+                init_log_alpha_null = np.ones(n_alpha_groups) * 1.0
+            model_null = lambda: MultiGroupDirichletMultinomialGLM(
+                K - 1, n_classes, init_A=init_A_null,
+                init_log_alpha=init_log_alpha_null,
+                alpha_group_idx=alpha_group_idx, n_alpha_groups=n_alpha_groups,
+                mixture=(null_space == "simplex"), row_weights=row_weights,
+            )
+            ll_null, model_null = fit_model(model_null, x_null, y_fit, device=device)
+
+            opt_warning = bool(ll_alt + 1e-2 < ll_null)
+            if opt_warning:
+                print(
+                    f"WARNING: optimization failed for intron_group {intron_group}, "
+                    f"target {target_name}: ll_null={ll_null} ll_full={ll_alt}"
+                )
+                p_value = 1.0
+            else:
+                p_value = lrtest(ll_null, ll_alt, n_classes - 1)
+            if np.isnan(p_value):
+                p_value = 1.0
+
         dfs_intron_group.append(pd.DataFrame(dict(
             intron_group=[intron_group], test_group=[target_name], p_value=[p_value],
             ll_null=[ll_null], ll=[ll_alt], n_classes=[n_classes], n_groups=[K],
@@ -763,7 +835,7 @@ def run_regression_multigroup(args):
             # *less* likely to reach significance, so it is not a source of
             # inflation - but individual p-values there deserve less weight.
             low_alpha=[alpha_target < LOW_ALPHA_THRESHOLD],
-            opt_warning=[opt_warning], tested=[True], skip_reason=[None],
+            opt_warning=[opt_warning], tested=[True], skip_reason=[skip_reason],
         )))
         dfs_intron.append(pd.DataFrame(dict(
             test_group=[target_name] * n_classes,
@@ -791,6 +863,10 @@ def _run_differential_splicing_multigroup(
     alpha_mode="per_group",
     weights="cells",
     null_space="simplex",
+    collapse_cells=True,
+    warm_start_null=True,
+    min_abs_delta_psi=None,
+    threads_per_job=1,
 ):
     group_labels = np.asarray(group_labels)
     assert len(group_labels) == adata.shape[0], "group_labels must be aligned with adata.obs"
@@ -832,6 +908,8 @@ def _run_differential_splicing_multigroup(
         min_cells_per_group=min_cells_per_group,
         null_space=null_space,
         group_names=group_names, device=device,
+        collapse_cells=collapse_cells, warm_start_null=warm_start_null,
+        min_abs_delta_psi=min_abs_delta_psi,
     )
 
     intron_groups = adata.var.intron_group.values
@@ -857,12 +935,17 @@ def _run_differential_splicing_multigroup(
         return (c, get_y(c), group_codes, target_codes, n_groups, opts)
 
     if n_jobs is not None and n_jobs != 1:
-        dfs_intron_group, dfs_intron = zip(
-            *Parallel(n_jobs=n_jobs)(
-                delayed(run_regression_multigroup)(make_args(c))
-                for c in tqdm(all_intron_groups)
+        # Each worker's torch would otherwise start as many threads as
+        # OMP_NUM_THREADS allows (often the whole allocation), so n_jobs workers
+        # oversubscribe the CPUs n_jobs-fold; on 16 CPUs that was ~5x slower.
+        # The fits are small, so one thread per worker is the efficient split.
+        with parallel_config(backend="loky", inner_max_num_threads=threads_per_job):
+            dfs_intron_group, dfs_intron = zip(
+                *Parallel(n_jobs=n_jobs)(
+                    delayed(run_regression_multigroup)(make_args(c))
+                    for c in tqdm(all_intron_groups)
+                )
             )
-        )
     else:
         dfs_intron_group, dfs_intron = zip(*[
             run_regression_multigroup(make_args(c)) for c in tqdm(all_intron_groups)
@@ -950,7 +1033,10 @@ def run_differential_splicing_multigroup(
     **kwargs
         Passed to `_run_differential_splicing_multigroup` (device,
         min_cells_per_intron_group, min_cells_per_target,
-        min_total_cells_per_intron, n_jobs, do_regroup, min_global_proportion).
+        min_total_cells_per_intron, n_jobs, do_regroup, min_global_proportion,
+        collapse_cells, warm_start_null, min_abs_delta_psi, threads_per_job).
+        See `run_regression_multigroup` for the three speed options;
+        threads_per_job caps each joblib worker's torch/BLAS threads (1).
 
     Returns
     -------
@@ -995,6 +1081,8 @@ def run_differential_splicing_multigroup(
     # BH within each target group, as in the one-vs-rest design. Intron groups
     # that were not testable for a given target (too few covered cells) are left
     # as NaN rather than entered as p=1, which would only make BH conservative.
+    # Targets whose LRT was skipped for a small |delta psi| (min_abs_delta_psi)
+    # are tested=True with p=1, so they do enter BH, conservatively.
     df_intron_group["p_value_adj"] = np.nan
     tested = df_intron_group[df_intron_group.tested]
     for g, idx in tested.groupby("test_group", observed=True).groups.items():

@@ -267,6 +267,39 @@ has a separate error (it inverts the `A`-block Hessian rather than taking the
 `A` block of the inverse, ignoring `log_alpha` as a nuisance parameter, which
 understates the variance).
 
+### 4a. Making each fit cheap (branch `multigroup-fast`)
+
+With many groups the per-fit cost is what limits the test. On Allen SSv4 mouse
+brain (70,867 cells, K = 210 subclasses, 32,867 intron groups) a fit took
+2-90 s on one thread (about 40 s on average), the null fits cost as much as the
+full fit, and 1 + 210 fits per intron group came to ~77,000 CPU-hours. Three
+changes, none of which changes the test:
+
+- `collapse_cells` (default on). The design row and the concentration of a cell
+  depend only on its group, so cells with the same group and the same counts
+  contribute identical log-likelihood terms. Fitting distinct rows with a
+  multiplicity (`row_weights`) is exact; 40,674 covered cells collapse to 2,783
+  rows in a typical intron group.
+- `warm_start_null` (default on). The null starts from the full fit's
+  coefficients for the other groups and its concentrations, which is feasible
+  and near-optimal; ~1,000 LBFGS evaluations per null fit become ~80.
+- `threads_per_job=1` for the joblib workers. Each worker's torch otherwise
+  takes `OMP_NUM_THREADS` threads (often the whole allocation), and 16 workers
+  on 16 CPUs ran ~5x slower.
+
+Checks: on 3 real intron groups x 3 targets the p-values agree with the plain
+fit to three decimals and the full-model log-likelihood to < 2e-5, at 29x the
+speed (16 s vs 464 s); with all ~146 eligible targets per intron group the cost
+is ~74 s per intron group (~675 CPU-hours for the dataset).
+`tests/test_multigroup_fast.py` checks the same on simulated data (|dll_null|,
+|dp| < 1e-8).
+
+`min_abs_delta_psi` (default off) is different: it skips the null fit for
+targets whose full-fit max |psi_a - psi_b| is below the threshold and reports
+p = 1 with `tested=True`, so those tests enter BH as p = 1. That can only make
+BH more conservative, and such events cannot pass a |delta PSI| filter anyway,
+but it is a choice about the procedure, not a pure speedup.
+
 ## 5. What was validated
 
 - **Exact reduction at K = 2.** p-values match `run_regression` to 5 significant
